@@ -37,6 +37,24 @@ fn rust_api_writes_loadable_core() -> Result<(), Box<dyn std::error::Error>> {
     }
     assert!(core.path().metadata().map(|m| m.len() > 0).unwrap_or(false));
 
+    // On Linux with pointer authentication GDB needs the code and data masks
+    // for each thread, including those stopped outside the dump call.
+    #[cfg(target_arch = "aarch64")]
+    // SAFETY: getauxval reads the process auxiliary vector without any pointers.
+    if unsafe { libc::getauxval(libc::AT_HWCAP) } & libc::HWCAP_PACA != 0
+        && which::which("readelf").is_ok()
+    {
+        let output = Command::new("readelf")
+            .arg("-n")
+            .arg(core.path())
+            .output()?;
+        assert!(output.status.success());
+        let notes = String::from_utf8_lossy(&output.stdout);
+        let threads = notes.matches("NT_PRSTATUS").count();
+        assert!(threads > 0);
+        assert_eq!(notes.matches("NT_ARM_PAC_MASK").count(), threads);
+    }
+
     if which::which("gdb").is_ok() {
         let exe = std::env::current_exe()?;
         // gdb against the test binary itself: the core came from this process.
