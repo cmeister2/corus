@@ -445,6 +445,27 @@ const NT_PRSTATUS: usize = 1;
 /// `NT_FPREGSET` note type (selects the FP/SIMD register set).
 const NT_FPREGSET: usize = 2;
 
+/// Linux note type for the data and instruction pointer authentication masks.
+pub const NT_ARM_PAC_MASK: u32 = 0x406;
+
+/// Read the two address masks from a stopped task, if supported by the kernel.
+/// These describe the layout of signed pointers and contain no signing keys.
+pub fn ptrace_pac_mask(pid: i32) -> Option<[u8; 16]> {
+    let mut masks = [0; 16];
+    // SAFETY: the buffer stays writable for the full iovec length. The kernel
+    // rejects tasks outside the tracer's control and unsupported regsets.
+    let size = unsafe {
+        ptrace_getregset(
+            pid,
+            NT_ARM_PAC_MASK as usize,
+            masks.as_mut_ptr().cast(),
+            masks.len(),
+        )
+    }
+    .ok()?;
+    (size == masks.len()).then_some(masks)
+}
+
 /// Kernel `struct iovec` for `PTRACE_GETREGSET`.
 #[repr(C)]
 struct Iovec {
@@ -473,7 +494,7 @@ pub unsafe fn ptrace_get_gpregs(
     out: *mut core::ffi::c_void,
     out_len: usize,
 ) -> Result<usize, i32> {
-    unsafe { ptrace_getregset(pid, NT_PRSTATUS, out, out_len) }
+    unsafe { ptrace_getregset(pid, NT_PRSTATUS, out, out_len) }.map(|_| 0)
 }
 
 /// Fill `out` (an `FpRegs`-shaped buffer of `out_len` bytes) with the stopped
@@ -491,7 +512,7 @@ pub unsafe fn ptrace_get_fpregs(
     out: *mut core::ffi::c_void,
     out_len: usize,
 ) -> Result<usize, i32> {
-    unsafe { ptrace_getregset(pid, NT_FPREGSET, out, out_len) }
+    unsafe { ptrace_getregset(pid, NT_FPREGSET, out, out_len) }.map(|_| 0)
 }
 
 /// Shared `PTRACE_GETREGSET` helper: build the iovec and issue the call.
@@ -524,4 +545,5 @@ unsafe fn ptrace_getregset(
             &mut iov as *mut Iovec as usize,
         )
     })
+    .map(|_| iov.iov_len)
 }

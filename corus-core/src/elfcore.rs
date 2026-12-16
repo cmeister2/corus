@@ -10,6 +10,7 @@
 //! extraction. That extra handling improves gdb unwinding *through* the vdso but
 //! is not required for a loadable core.
 
+use crate::dump::ExtraNote;
 use crate::elf::{AuxvT, Ehdr, FpRegs, PT_LOAD, PT_NOTE, Phdr, Prpsinfo, Prstatus, Regs};
 use crate::io::{MEMORY_BUFFER_SIZE, Pipe, Writer, read_memory};
 use crate::notes::{self, NoteWriteError, note_size};
@@ -85,7 +86,11 @@ impl CoreInputs<'_> {
     }
 
     /// Write the full PT_NOTE section.
-    fn write_notes(&self, w: &mut dyn Writer) -> Result<(), CreateElfCoreError> {
+    fn write_notes(
+        &self,
+        w: &mut dyn Writer,
+        thread_note: Option<ExtraNote>,
+    ) -> Result<(), CreateElfCoreError> {
         // PRPSINFO first.
         notes::write_prpsinfo(w, self.prpsinfo)?;
         // NT_PRXREG (core_user) for the main thread, right after PRPSINFO (matches
@@ -97,21 +102,20 @@ impl CoreInputs<'_> {
         // faulted), then the rest - matching the C's two-pass order.
         let mut status: Prstatus = unsafe { mem::zeroed() };
         let main = self.main_thread.min(self.threads.len().saturating_sub(1));
-        if !self.threads.is_empty() {
-            let thread = &self.threads[main];
+        let first = self.threads.get(main);
+        let rest = self
+            .threads
+            .iter()
+            .enumerate()
+            .filter_map(|(i, thread)| (i != main).then_some(thread));
+        for thread in first.into_iter().chain(rest) {
             status.pr_pid = thread.pid;
             status.pr_reg = thread.regs;
             notes::write_prstatus(w, &status)?;
             notes::write_prfpreg(w, &thread.fpregs)?;
-        }
-        for (idx, thread) in self.threads.iter().enumerate() {
-            if idx == main {
-                continue;
+            if let Some(note) = thread_note {
+                notes::write_extra_note(w, note.name, note.note_type, note.description)?;
             }
-            status.pr_pid = thread.pid;
-            status.pr_reg = thread.regs;
-            notes::write_prstatus(w, &status)?;
-            notes::write_prfpreg(w, &thread.fpregs)?;
         }
         // AUXV.
         if !self.auxv.is_empty() {
@@ -141,6 +145,19 @@ impl CoreInputs<'_> {
     /// change concurrently and are always observed on a best-effort basis.
     /// Unreadable pages are copied as zeros through a kernel memory probe.
     pub unsafe fn create_elf_core(&self, w: &mut dyn Writer) -> Result<(), CreateElfCoreError> {
+        // SAFETY: the caller provides the same mapping guarantees.
+        unsafe { self.create_with_thread_note(w, None) }
+    }
+
+    /// Attach a shared architecture register set to every thread's notes.
+    ///
+    /// # Safety
+    /// The requirements of [`Self::create_elf_core`] apply.
+    pub(crate) unsafe fn create_with_thread_note(
+        &self,
+        w: &mut dyn Writer,
+        thread_note: Option<ExtraNote>,
+    ) -> Result<(), CreateElfCoreError> {
         let pagesize = self.pagesize;
         let num_mappings = self.mappings.len();
         let loopback = Pipe::new().map_err(|_| CreateElfCoreError::Segment)?;
@@ -158,7 +175,8 @@ impl CoreInputs<'_> {
         // --- Program headers ---
         // PT_NOTE comes first; its file offset is just past all the phdrs.
         let phdrs_end = EHDR + (num_mappings + 1) * PHDR;
-        let note_filesz = self.note_section_size();
+        let note_filesz =
+            self.note_section_size() + thread_note_size(self.threads.len(), thread_note);
 
         let mut note_phdr: Phdr = unsafe { mem::zeroed() };
         note_phdr.p_type = PT_NOTE;
@@ -189,7 +207,7 @@ impl CoreInputs<'_> {
         }
 
         // --- Note section ---
-        self.write_notes(w)?;
+        self.write_notes(w, thread_note)?;
 
         // --- Page alignment padding before segments ---
         if note_align > 0 {
@@ -255,6 +273,13 @@ impl CoreInputs<'_> {
 const PHDR: usize = mem::size_of::<Phdr>();
 /// Size of an ELF file header.
 const EHDR: usize = mem::size_of::<Ehdr>();
+
+/// Size of an optional architecture note repeated once for each thread.
+pub(crate) fn thread_note_size(count: usize, note: Option<ExtraNote>) -> usize {
+    note.map_or(0, |note| {
+        count * note_size(note.name.len() + 1, note.description.len())
+    })
+}
 
 /// Size of one fixed-payload CORE note (header + padded "CORE" + descriptor).
 const fn core_note(descsz: usize) -> usize {

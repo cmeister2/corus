@@ -261,6 +261,10 @@ pub unsafe fn dump_core_with(
 pub struct CapturedDump {
     /// Per-thread register snapshots (GP + FP) for the PRSTATUS/PRFPREG notes.
     pub threads: [ThreadState; MAX_DUMP_THREADS],
+    /// Linux AArch64 pointer authentication masks shared by this address space.
+    /// Zero bytes indicate that the optional register set was unavailable.
+    #[cfg(target_arch = "aarch64")]
+    pub pac_mask: [u8; 16],
     /// Number of valid entries in `threads`.
     pub n_threads: usize,
     /// Index into `threads` of the main (faulting) thread.
@@ -376,6 +380,14 @@ pub unsafe fn capture_dump(
     cap.n_threads = n_threads;
     cap.main_idx = main_idx;
 
+    // GDB enables pointer authentication from AT_HWCAP and needs both address
+    // masks to unwind signed return addresses. Read them before releasing the
+    // tracer relationship. Linux derives them from the process address layout.
+    #[cfg(target_arch = "aarch64")]
+    if n_threads > 0 {
+        cap.pac_mask = arch::ptrace_pac_mask(pids[main_idx]).unwrap_or_default();
+    }
+
     // --- AUXV --- best-effort; failure to read auxv is not fatal.
     cap.n_auxv = read_auxv(&mut cap.auxv).unwrap_or(0);
 
@@ -438,13 +450,27 @@ pub unsafe fn serialize_dump(
     let kept = unsafe { finalize_mappings(&mut maps, parsed, pagesize, &loopback, &mut scratch) };
     drop(loopback);
 
+    #[cfg(target_arch = "aarch64")]
+    let thread_note = (cap.pac_mask != [0; 16]).then_some(ExtraNote {
+        name: b"LINUX",
+        note_type: arch::NT_ARM_PAC_MASK,
+        description: &cap.pac_mask,
+    });
+    #[cfg(not(target_arch = "aarch64"))]
+    let thread_note = None;
+
     // Priority limiting: shrink/drop the largest segments first so the whole
     // core fits in max_length (COREDUMPER_FLAG_LIMITED_BY_PRIORITY).
     if opts.prioritize
         && let Some(limit) = opts.max_length
     {
-        let header_overhead =
-            estimate_header_size(cap.n_threads, cap.n_auxv, &maps[..kept], opts.notes);
+        let header_overhead = estimate_header_size(
+            cap.n_threads,
+            cap.n_auxv,
+            &maps[..kept],
+            opts.notes,
+            thread_note,
+        );
         apply_priority_limit(&mut maps[..kept], limit, header_overhead);
     }
 
@@ -473,7 +499,7 @@ pub unsafe fn serialize_dump(
         user: user.as_ref(),
     };
 
-    unsafe { inp.create_elf_core(w) }.map_err(DumpError::CreateElfCore)
+    unsafe { inp.create_with_thread_note(w, thread_note) }.map_err(DumpError::CreateElfCore)
 }
 
 /// Estimate the non-segment portion of the core (Ehdr + phdrs + note section)
@@ -493,6 +519,7 @@ fn estimate_header_size(
     n_auxv: usize,
     mappings: &[Mapping],
     notes: &[ExtraNote],
+    thread_note: Option<ExtraNote>,
 ) -> usize {
     use crate::elfcore::note_section_size_for;
     let ehdr = mem::size_of::<crate::elf::Ehdr>();
@@ -501,7 +528,7 @@ fn estimate_header_size(
     // The NT_PRXREG note is emitted whenever there is a main thread.
     let notesz = note_section_size_for(n_threads, n_auxv, mappings, notes, n_threads > 0);
 
-    ehdr + phdrs + notesz
+    ehdr + phdrs + notesz + crate::elfcore::thread_note_size(n_threads, thread_note)
 }
 
 /// Reduce `write_size` of the largest mappings until the total core size fits
