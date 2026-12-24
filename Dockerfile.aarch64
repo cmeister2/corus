@@ -3,7 +3,7 @@
 # Provides an arm64 environment with the Rust toolchain, cargo-nextest, and the
 # native tools the project needs (gdb/readelf/gcore via elfutils + binutils, a C
 # compiler for the C-ABI sources). Built natively on an arm64 runner.
-FROM rust:1-bookworm@sha256:348bbd81d9ca743b08e1093f830fb4c0460cedbf34e99689bb8f68872a33efd8
+FROM rust:1-bookworm@sha256:ee8a3230f0354f37138a93947f3e75893448215e160623e125340aa2da114b1d
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
